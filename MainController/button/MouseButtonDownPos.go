@@ -1,4 +1,4 @@
-package mc
+package btn
 
 import (
 	c "github.com/vault-thirteen/Direct2D/common"

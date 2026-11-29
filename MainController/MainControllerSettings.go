@@ -12,6 +12,7 @@ const (
 
 const (
 	Field_MessageChannelSize = "messageChannelSize"
+	Field_AppHwnd            = "appHwnd"
 )
 
 type MainControllerSettings struct {

@@ -7,12 +7,12 @@ import (
 	"unsafe"
 
 	as "github.com/vault-thirteen/Direct2D/AppSettings"
-	img "github.com/vault-thirteen/Direct2D/Image"
 	mc "github.com/vault-thirteen/Direct2D/MainController"
+	btn "github.com/vault-thirteen/Direct2D/MainController/button"
+	mcm "github.com/vault-thirteen/Direct2D/MainController/message"
 	p "github.com/vault-thirteen/Direct2D/Printer"
 	c "github.com/vault-thirteen/Direct2D/common"
 	"github.com/vault-thirteen/auxie/cio"
-	ac "github.com/vault-thirteen/auxie/colour"
 	"github.com/vault-thirteen/auxie/errors"
 	"github.com/vault-thirteen/auxie/os/win32"
 	b "github.com/vault-thirteen/auxie/os/win32/base"
@@ -36,27 +36,25 @@ type App struct {
 	// communication with Windows O.S.
 	mc *mc.MainController
 
-	frameBufferImage           *img.Image //TODO
-	images                     []*img.Image
-	hwnd                       b.HWND
-	width                      b.UINT32
-	height                     b.UINT32
+	hwnd b.HWND
+
+	clientZoneWidth  b.UINT32
+	clientZoneHeight b.UINT32
+
 	direct2DFactory            *i.ID2D1Factory
 	windowClassName            b.LPCWSTR
 	pIWICFactory               *i.IWICImagingFactory
 	renderTargetProperties     *t.D2D1_RENDER_TARGET_PROPERTIES
 	hwndRenderTargetProperties *t.D2D1_HWND_RENDER_TARGET_PROPERTIES
 	renderTarget               *i.ID2D1HwndRenderTarget
-	bitmapProperties           *t.D2D1_BITMAP_PROPERTIES
-	bitmapSize                 t.D2D1_SIZE_U
 	bitmap                     *i.ID2D1Bitmap
+	frame                      []byte
 }
 
 func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error) {
 	app = &App{
 		settings: settings,
 		instance: instance,
-		images:   make([]*img.Image, 0, len(settings.ImagesToLoad)),
 	}
 
 	err = app.selfCheck()
@@ -96,17 +94,6 @@ func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error
 		return nil, err
 	}
 
-	// Images.
-	var image *img.Image
-	for _, filePath := range settings.ImagesToLoad {
-		image, err = img.NewImageFromFile(filePath, app.settings.UseStraightAlphaChannelForImportedImages)
-		if err != nil {
-			return nil, err
-		}
-
-		app.images = append(app.images, image)
-	}
-
 	return app, nil
 }
 func (app *App) Run() (err error) {
@@ -139,22 +126,7 @@ func (app *App) Run() (err error) {
 		}()
 	}
 
-	// 3. Start the main controller.
-	{
-		err = app.mc.Start()
-		if err != nil {
-			return err
-		}
-
-		defer func() {
-			if needRollBack {
-				derr := app.mc.Stop()
-				err = errors.Combine(err, derr)
-			}
-		}()
-	}
-
-	// 4. Initialise the COM library.
+	// 3. Initialise the COM library.
 	{
 		err = windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED)
 		if err != nil {
@@ -168,7 +140,7 @@ func (app *App) Run() (err error) {
 		}()
 	}
 
-	// 5. Create the Direct2D factory.
+	// 4. Create the Direct2D factory.
 	{
 		var factoryOptions t.D2D1_FACTORY_OPTIONS
 		if app.settings.Debug.IsEnabled {
@@ -194,7 +166,7 @@ func (app *App) Run() (err error) {
 		}()
 	}
 
-	// 6. Register the window class.
+	// 5. Register the window class.
 	var wc t.WNDCLASSEXW
 	{
 		var cursor b.HCURSOR
@@ -235,7 +207,7 @@ func (app *App) Run() (err error) {
 		}()
 	}
 
-	// 7. Create a window.
+	// 6. Create a window.
 	{
 		var windowName b.LPCWSTR
 		windowName, err = syscall.UTF16PtrFromString(app.settings.Window.Name)
@@ -264,6 +236,21 @@ func (app *App) Run() (err error) {
 		defer func() {
 			if needRollBack {
 				_, derr := win32.DestroyWindow(app.hwnd)
+				err = errors.Combine(err, derr)
+			}
+		}()
+	}
+
+	// 7. Start the main controller.
+	{
+		err = app.mc.Start(app.hwnd)
+		if err != nil {
+			return err
+		}
+
+		defer func() {
+			if needRollBack {
+				derr := app.mc.Stop()
 				err = errors.Combine(err, derr)
 			}
 		}()
@@ -348,7 +335,9 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 		app.printMessage(c.Msg_MessageReaderStop)
 	}()
 
-	var msg t.MSG
+	var winMsg t.MSG
+	var mcMsg c.OsChanMsg
+	var mcChannelIsClosed bool
 	var loop = true
 
 	for loop {
@@ -367,10 +356,50 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 		switch dwResult {
 		case windows.WAIT_OBJECT_0:
 			{
-				// hDataEvent has happened. Read all queued messages.
-				//TODO
-				x := <-*app.osThreadChannel
-				app.printMessage(x.Text)
+				// hDataEvent has happened. We have new messages from MC.
+				// Read all queued messages.
+				var haveMessages = true
+				for haveMessages {
+					select {
+					case mcMsg, mcChannelIsClosed = <-*app.osThreadChannel:
+						{
+							if mcChannelIsClosed {
+								haveMessages = false
+								break
+							}
+
+							// Process a message.
+							switch mcMsg.Type {
+							case c.OsChanMsgType_Frame:
+								{
+									// Save frame pixels.
+									app.frame = mcMsg.Frame
+
+									// Copy pixels to bitmap.
+									var size = app.bitmap.GetSize()
+									if (app.clientZoneWidth != b.UINT32(size.Width)) || (app.clientZoneHeight != b.UINT32(size.Height)) {
+										return errors.ErrorFromText(c.Err_SizeMismatch)
+									}
+
+									var destinationRect = t.D2D1_RectU(0.0, 0.0, b.UINT32(size.Width), b.UINT32(size.Height))
+									lineStride := b.UINT32(size.Width) * 4
+									_, err = app.bitmap.CopyFromMemory(&destinationRect, app.frame, lineStride)
+									if err != nil {
+										return err
+									}
+
+									// Mark operation as completed.
+									mcMsg.WG.Done()
+								}
+
+							default:
+								return errors.ErrorFromText(c.Err_UnsupportedMessageType)
+							}
+						}
+					default:
+						haveMessages = false
+					}
+				}
 			}
 
 		case windows.WAIT_OBJECT_0 + 1:
@@ -378,17 +407,17 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 				// We have new messages from O.S. Read them all.
 				var haveMessagesFromOs b.BOOL
 				for {
-					haveMessagesFromOs = win32.PeekMessageW(&msg, 0, 0, 0, b.PM_REMOVE)
+					haveMessagesFromOs = win32.PeekMessageW(&winMsg, 0, 0, 0, b.PM_REMOVE)
 					if haveMessagesFromOs != b.TRUE {
 						break
 					}
-					if e.WM(msg.Message) == e.WM_QUIT {
+					if e.WM(winMsg.Message) == e.WM_QUIT {
 						loop = false
 						break
 					}
 
-					_ = win32.TranslateMessage(&msg)
-					_ = win32.DispatchMessageW(&msg)
+					_ = win32.TranslateMessage(&winMsg)
+					_ = win32.DispatchMessageW(&winMsg)
 				}
 			}
 
@@ -483,21 +512,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_None, mc.ButtonState_Released)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_None, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -511,21 +540,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_Left, mc.ButtonState_Pressed)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_Left, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -539,21 +568,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_Left, mc.ButtonState_Released)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_Left, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -567,21 +596,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_Right, mc.ButtonState_Pressed)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_Right, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -595,21 +624,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_Right, mc.ButtonState_Released)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_Right, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -623,21 +652,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_Middle, mc.ButtonState_Pressed)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_Middle, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -651,21 +680,21 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			mx := int(int16(lParam & 0xffff))
 			my := int(int16((lParam >> 16) & 0xffff))
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, mc.MouseButtonType_Middle, mc.ButtonState_Released)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btn.MouseButtonType_Middle, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -682,8 +711,8 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				return 0
 			}
 
-			var keyboardEvent *mc.MainControllerMessageKeyboardEvent
-			keyboardEvent, err = mc.NewMainControllerMessageKeyboardEvent(keyCode, mc.ButtonState_Pressed)
+			var keyboardEvent *mcm.MainControllerMessageKeyboardEvent
+			keyboardEvent, err = mcm.NewMainControllerMessageKeyboardEvent(keyCode, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -696,14 +725,14 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				}
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_KeyboardEvent, keyboardEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_KeyboardEvent, keyboardEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -720,8 +749,8 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				return 0
 			}
 
-			var keyboardEvent *mc.MainControllerMessageKeyboardEvent
-			keyboardEvent, err = mc.NewMainControllerMessageKeyboardEvent(keyCode, mc.ButtonState_Pressed)
+			var keyboardEvent *mcm.MainControllerMessageKeyboardEvent
+			keyboardEvent, err = mcm.NewMainControllerMessageKeyboardEvent(keyCode, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -734,14 +763,14 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				}
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_KeyboardEvent, keyboardEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_KeyboardEvent, keyboardEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -754,8 +783,8 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 		{
 			keyCode := cio.KeyCode(wParam)
 
-			var keyboardEvent *mc.MainControllerMessageKeyboardEvent
-			keyboardEvent, err = mc.NewMainControllerMessageKeyboardEvent(keyCode, mc.ButtonState_Released)
+			var keyboardEvent *mcm.MainControllerMessageKeyboardEvent
+			keyboardEvent, err = mcm.NewMainControllerMessageKeyboardEvent(keyCode, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -768,14 +797,14 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				}
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_KeyboardEvent, keyboardEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_KeyboardEvent, keyboardEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -788,8 +817,8 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 		{
 			keyCode := cio.KeyCode(wParam)
 
-			var keyboardEvent *mc.MainControllerMessageKeyboardEvent
-			keyboardEvent, err = mc.NewMainControllerMessageKeyboardEvent(keyCode, mc.ButtonState_Released)
+			var keyboardEvent *mcm.MainControllerMessageKeyboardEvent
+			keyboardEvent, err = mcm.NewMainControllerMessageKeyboardEvent(keyCode, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -802,14 +831,14 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				}
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_KeyboardEvent, keyboardEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_KeyboardEvent, keyboardEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -824,28 +853,28 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			my := int(int16((lParam >> 16) & 0xffff))
 
 			mwDelta := int16(wParam >> 16)
-			var btnType mc.MouseButtonType
+			var btnType btn.MouseButtonType
 			if mwDelta > 0 {
-				btnType = mc.MouseButtonType_WheelUp
+				btnType = btn.MouseButtonType_WheelUp
 			} else {
-				btnType = mc.MouseButtonType_WheelDown
+				btnType = btn.MouseButtonType_WheelDown
 			}
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, btnType, mc.ButtonState_Pressed)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btnType, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -860,33 +889,33 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			my := int(int16((lParam >> 16) & 0xffff))
 
 			xButton := uint16(wParam >> 16)
-			var btnType mc.MouseButtonType
+			var btnType btn.MouseButtonType
 			switch xButton {
 			case b.XBUTTON1:
-				btnType = mc.MouseButtonType_X1
+				btnType = btn.MouseButtonType_X1
 			case b.XBUTTON2:
-				btnType = mc.MouseButtonType_X2
+				btnType = btn.MouseButtonType_X2
 			default:
 				err = errors.ErrorFromText(c.Err_UnknownType)
 				app.printMessage(err)
 				return 0
 			}
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, btnType, mc.ButtonState_Pressed)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btnType, btn.ButtonState_Pressed)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -901,33 +930,33 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			my := int(int16((lParam >> 16) & 0xffff))
 
 			xButton := uint16(wParam >> 16)
-			var btnType mc.MouseButtonType
+			var btnType btn.MouseButtonType
 			switch xButton {
 			case b.XBUTTON1:
-				btnType = mc.MouseButtonType_X1
+				btnType = btn.MouseButtonType_X1
 			case b.XBUTTON2:
-				btnType = mc.MouseButtonType_X2
+				btnType = btn.MouseButtonType_X2
 			default:
 				err = errors.ErrorFromText(c.Err_UnknownType)
 				app.printMessage(err)
 				return 0
 			}
 
-			var mouseEvent *mc.MainControllerMessageMouseEvent
-			mouseEvent, err = mc.NewMainControllerMessageMouseEvent(mx, my, btnType, mc.ButtonState_Released)
+			var mouseEvent *mcm.MainControllerMessageMouseEvent
+			mouseEvent, err = mcm.NewMainControllerMessageMouseEvent(mx, my, btnType, btn.ButtonState_Released)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_MouseEvent, mouseEvent)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_MouseEvent, mouseEvent)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -943,11 +972,11 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				app.printMessage(c.Msg_WM_SIZE)
 			}
 
-			app.width = b.UINT(b.LOWORD(uintptr(lParam)))
-			app.height = b.UINT(b.HIWORD(uintptr(lParam)))
+			app.clientZoneWidth = b.UINT(b.LOWORD(uintptr(lParam)))
+			app.clientZoneHeight = b.UINT(b.HIWORD(uintptr(lParam)))
 
-			if (app.width <= 0) || (app.height <= 0) {
-				err = errors.ErrorFromFormattedText(c.Errf_InvalidSizeRequest, app.width, app.height)
+			if (app.clientZoneWidth <= 0) || (app.clientZoneHeight <= 0) {
+				err = errors.ErrorFromFormattedText(c.Errf_InvalidSizeRequest, app.clientZoneWidth, app.clientZoneHeight)
 				app.printMessage(err)
 				return 0
 			}
@@ -975,14 +1004,14 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				app.printMessage(c.Msg_WM_CLOSE)
 			}
 
-			var mcm *mc.MainControllerMessage
-			mcm, err = mc.NewMainControllerMessage(mc.MainControllerMessageType_Quit, nil)
+			var mcMsg *mcm.MainControllerMessage
+			mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_Quit, nil)
 			if err != nil {
 				app.printMessage(err)
 				return 0
 			}
 
-			err = app.mc.ReceiveMessage(mcm)
+			err = app.mc.ReceiveMessage(mcMsg)
 			if err != nil {
 				app.printMessage(err)
 				return 0
@@ -1034,29 +1063,53 @@ func (app *App) onResize(wParam b.WPARAM) (err error) {
 		return nil
 	}
 
-	size := t.D2D1_SizeU(app.width, app.height)
+	// Resize the render target.
+	{
+		size := t.D2D1_SizeU(app.clientZoneWidth, app.clientZoneHeight)
 
-	var mbs b.UINT32 = app.renderTarget.GetMaximumBitmapSize()
-	if size.Width > mbs {
-		return errors.ErrorFromFormattedText(c.Errf_SizeExceedsMaximumSize, size.Width, mbs)
-	}
-	if size.Height > mbs {
-		return errors.ErrorFromFormattedText(c.Errf_SizeExceedsMaximumSize, size.Height, mbs)
-	}
-
-	var hr b.HRESULT
-	hr, err = app.renderTarget.Resize(&size)
-	if err != nil {
-		if hr == b.D2DERR_RECREATE_TARGET {
-			app.discardDeviceResources()
+		var mbs = app.renderTarget.GetMaximumBitmapSize()
+		if size.Width > mbs {
+			return errors.ErrorFromFormattedText(c.Errf_SizeExceedsMaximumSize, size.Width, mbs)
 		}
+		if size.Height > mbs {
+			return errors.ErrorFromFormattedText(c.Errf_SizeExceedsMaximumSize, size.Height, mbs)
+		}
+
+		var hr b.HRESULT
+		hr, err = app.renderTarget.Resize(&size)
+		if err != nil {
+			if hr == b.D2DERR_RECREATE_TARGET {
+				app.discardDeviceResources()
+			}
+			return err
+		}
+	}
+
+	err = app.resizeBitmap()
+	if err != nil {
 		return err
 	}
 
 	if app.settings.Debug.IsEnabled {
 		if app.settings.Debug.ShowWindowSizeOnResize {
-			txt := cio.FormatMessage("Window is resized. width:%+v height:%+v wParam:%+v", app.width, app.height, wParam)
+			txt := cio.FormatMessage("Window is resized. width:%+v height:%+v wParam:%+v", app.clientZoneWidth, app.clientZoneHeight, wParam)
 			app.printMessage(txt)
+		}
+	}
+
+	// Send message to MC.
+	{
+		var resizeEvent = mcm.NewMainControllerMessageResizeEvent(app.clientZoneWidth, app.clientZoneHeight)
+
+		var mcMsg *mcm.MainControllerMessage
+		mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_ResizeEvent, resizeEvent)
+		if err != nil {
+			return err
+		}
+
+		err = app.mc.ReceiveMessage(mcMsg)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -1068,33 +1121,13 @@ func (app *App) onRender() (err error) {
 		return err
 	}
 
-	var hr b.HRESULT
-	// ID2D1HwndRenderTarget::CheckWindowState method (d2d1.h)
-	// https://learn.microsoft.com/en-gb/windows/win32/api/d2d1/nf-d2d1-id2d1hwndrendertarget-checkwindowstate
-	/*
-		Return value
-		Type: D2D1_WINDOW_STATE
-		A value that indicates whether the HWND associated with this render target is occluded.
-	*/
-	// D2D1_WINDOW_STATE enumeration (d2d1.h)
-	// https://learn.microsoft.com/en-us/windows/win32/api/d2d1/ne-d2d1-d2d1_window_state
-	/*
-		typedef enum D2D1_WINDOW_STATE {
-		  D2D1_WINDOW_STATE_NONE = 0x0000000,
-		  D2D1_WINDOW_STATE_OCCLUDED = 0x0000001,
-		  D2D1_WINDOW_STATE_FORCE_DWORD = 0xffffffff
-		} ;
-	*/
-	// If window state can only be 0 or 1, then why do I receive value 2291728413 ?????
-	// Microsoft will not tell you. Microsoft Direct2D API must burn in hell.
 	var windowsState = app.renderTarget.CheckWindowState()
 	if windowsState != e.D2D1_WINDOW_STATE_NONE {
 		if windowsState == e.D2D1_WINDOW_STATE_OCCLUDED {
 			// Do not render an occluded window.
 			return nil
 		}
-		hr = b.HRESULT(windowsState)
-		return hr
+		return b.HRESULT(windowsState)
 	}
 
 	app.renderTarget.BeginDraw()
@@ -1104,11 +1137,16 @@ func (app *App) onRender() (err error) {
 	app.renderTarget.Clear(&color)
 
 	if app.bitmap != nil {
-		var size t.D2D1_SIZE_F = app.bitmap.GetSize()
+		var size = app.bitmap.GetSize()
+		if (app.clientZoneWidth != b.UINT32(size.Width)) || (app.clientZoneHeight != b.UINT32(size.Height)) {
+			return errors.ErrorFromText(c.Err_SizeMismatch)
+		}
+
 		var destinationRect = t.D2D1_RectF(0.0, 0.0, size.Width, size.Height)
 		app.renderTarget.DrawBitmap(app.bitmap, &destinationRect, b.FLOAT(1.0), e.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nil)
 	}
 
+	var hr b.HRESULT
 	hr, err = app.renderTarget.EndDraw()
 	if err != nil {
 		if hr == b.D2DERR_RECREATE_TARGET {
@@ -1128,7 +1166,7 @@ func (app *App) createDeviceResources() (err error) {
 		return err
 	}
 
-	err = app.loadBitmap()
+	err = app.initBitmap()
 	if err != nil {
 		return err
 	}
@@ -1136,7 +1174,7 @@ func (app *App) createDeviceResources() (err error) {
 	return nil
 }
 func (app *App) discardDeviceResources() {
-	app.unloadBitmap()
+	app.finBitmap()
 	app.destroyRenderTarget()
 }
 func (app *App) createRenderTarget() (err error) {
@@ -1184,84 +1222,57 @@ func (app *App) destroyRenderTarget() {
 	_ = app.renderTarget.Release()
 	app.renderTarget = nil
 }
-func (app *App) loadBitmap() (err error) {
+func (app *App) initBitmap() (err error) {
 	if app.bitmap != nil {
 		return nil
 	}
 
-	if len(app.images) == 0 {
-		return nil
+	var bitmapSize = t.D2D1_SIZE_U{
+		Width:  app.clientZoneWidth,
+		Height: app.clientZoneHeight,
 	}
-
-	var image = app.images[0]
-
-	// Check formats.
-	if image.AlphaChannelMode != app.settings.BitmapFormat.AlphaMode {
-		return errors.ErrorFromFormattedText(c.Errf_BitmapAlphaModeMismatch, app.settings.BitmapFormat.AlphaMode, image.AlphaChannelMode)
-	}
-
-	// Of all the colour models which are supported in Go language, only RGBA
-	// model has chances to be used. Unfortunately, Google corporation does not
-	// support alternative technologies and standards.
-	if image.ColourModelType != ac.ColourModelType_RGBA {
-		return errors.ErrorFromText(c.Err_UnsupportedPixelFormat)
-	}
-
-	// Of all the colour models which are supported by Direct2D API, only BGRA
-	// model has chances to be used. Unfortunately, Microsoft corporation does
-	// not support alternative technologies and standards.
-	var expectedPixelFormat = app.settings.BitmapFormat.PixelFormat
-	if expectedPixelFormat != e.DXGI_FORMAT_B8G8R8A8_UNORM {
-		return errors.ErrorFromText(c.Err_UnsupportedPixelFormat)
-	}
-
-	// Convert image from RGBA into BGRA model.
-	var pixelData []byte
-	pixelData, err = image.PixelDataAsBGRA()
-	if err != nil {
-		return err
-	}
-
-	app.bitmapSize = t.D2D1_SIZE_U{
-		Width:  b.UINT32(image.Size.Width),
-		Height: b.UINT32(image.Size.Height),
-	}
-
-	// While we do not support YCbCr format, we process only RGBA images.
-	var lineStride int
-	lineStride, _, _ = image.LineStride()
-	var pitch = b.UINT32(lineStride)
 
 	var bitmapProperties = t.D2D1_BITMAP_PROPERTIES{
 		PixelFormat: t.D2D1_PIXEL_FORMAT{
-			Format:    expectedPixelFormat,
-			AlphaMode: image.AlphaChannelMode,
+			Format:    e.DXGI_FORMAT_B8G8R8A8_UNORM,
+			AlphaMode: e.D2D1_ALPHA_MODE_PREMULTIPLIED,
 		},
 		DpiX: b.DefaultDpiX,
 		DpiY: b.DefaultDpiY,
 	}
-	app.bitmapProperties = &bitmapProperties
 
 	// List of formats supported by ID2D1Bitmap in Direct2D:
 	// https: //learn.microsoft.com/en-us/windows/win32/direct2d/supported-pixel-formats-and-alpha-modes#specifying-a-pixel-format-for-an-id2d1bitmap
-	_, err = app.renderTarget.CreateBitmap(app.bitmapSize, pixelData, pitch, app.bitmapProperties, &app.bitmap)
+	_, err = app.renderTarget.CreateBitmap(bitmapSize, nil, 0, &bitmapProperties, &app.bitmap)
 	if err != nil {
 		return err
 	}
 
 	sizeInPx := app.bitmap.GetPixelSize()
-	if (sizeInPx.Width != app.bitmapSize.Width) || (sizeInPx.Height != app.bitmapSize.Height) {
+	if (sizeInPx.Width != bitmapSize.Width) || (sizeInPx.Height != bitmapSize.Height) {
 		return errors.ErrorFromText(c.Err_SizeMismatch)
 	}
 
 	return nil
 }
-func (app *App) unloadBitmap() {
+func (app *App) resizeBitmap() (err error) {
 	if app.bitmap == nil {
-		return
+		return errors.ErrorFromText(c.Err_NullPointer)
 	}
 
-	if len(app.images) == 0 {
+	// Windows API can not resize bitmaps.
+	// We need to re-initialise it to change its size.
+	app.finBitmap()
+
+	err = app.initBitmap()
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+func (app *App) finBitmap() {
+	if app.bitmap == nil {
 		return
 	}
 

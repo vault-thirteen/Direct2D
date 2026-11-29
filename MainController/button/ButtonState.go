@@ -1,4 +1,4 @@
-package mc
+package btn
 
 type ButtonState byte
 
