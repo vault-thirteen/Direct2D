@@ -63,7 +63,7 @@ func NewMainController(settings *MainControllerSettings) (mc *MainController, er
 	}
 
 	var x any
-	x, err = mcci.NewImageWithSizeAndColour(1, 1, color.RGBA{R: 0xFF, G: 0xFF, B: 0x00, A: 0xFF}, mcci.PixelFormat_Integer_1B, mcci.AlphaChannelMode_Straight)
+	x, err = mcci.NewImageWithSizeAndColour(1, 1, color.RGBA{R: 0, G: 0, B: 0, A: 0}, mcci.PixelFormat_Integer_1B, mcci.AlphaChannelMode_Straight)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +186,15 @@ func (mc *MainController) processResizeEvent(msg *mcm.MainControllerMessage) {
 
 	mc.frameImage.Resize(width, height)
 
-	frameBytes, err := mc.frameImage.ExportToDirect2D(e.DXGI_FORMAT_B8G8R8A8_UNORM, e.D2D1_ALPHA_MODE_PREMULTIPLIED)
+	var dstArea = mcci.NewAreaFromDimensions(width, height)
+	err := mc.frameImage.FillWithColour(color.RGBA{R: 127, G: 127, B: 0, A: 255}, dstArea)
+	if err != nil {
+		errors.LogError(err)
+		return
+	}
+
+	var frameBytes []byte
+	frameBytes, err = mc.frameImage.ExportToDirect2D(e.DXGI_FORMAT_B8G8R8A8_UNORM, e.D2D1_ALPHA_MODE_PREMULTIPLIED)
 	if err != nil {
 		errors.LogError(err)
 		return
