@@ -289,7 +289,7 @@ func (app *App) Run() (err error) {
 		}()
 	}
 
-	// 8. Read O.S. messages.
+	// 10. Read O.S. messages.
 	// Unfortunately, Windows API does not support message readers in separate
 	// threads. We must read messages in the same O.S. thread where our window
 	// was created.
@@ -368,36 +368,14 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 								break
 							}
 
-							// Process a message.
-							switch mcMsg.Type {
-							case c.OsChanMsgType_Frame:
-								{
-									// Save frame pixels.
-									app.frame = mcMsg.Frame
-
-									// Copy pixels to bitmap.
-									var size = app.bitmap.GetSize()
-									if (app.clientZoneWidth != b.UINT32(size.Width)) || (app.clientZoneHeight != b.UINT32(size.Height)) {
-										return errors.ErrorFromText(c.Err_SizeMismatch)
-									}
-
-									var destinationRect = t.D2D1_RectU(0.0, 0.0, b.UINT32(size.Width), b.UINT32(size.Height))
-									lineStride := b.UINT32(size.Width) * 4
-									_, err = app.bitmap.CopyFromMemory(&destinationRect, app.frame, lineStride)
-									if err != nil {
-										return err
-									}
-
-									// Mark operation as completed.
-									mcMsg.WG.Done()
-								}
-
-							default:
-								return errors.ErrorFromText(c.Err_UnsupportedMessageType)
+							err = app.processMessageFromMc(mcMsg)
+							if err != nil {
+								return err
 							}
 						}
 					default:
 						haveMessages = false
+						break
 					}
 				}
 			}
@@ -427,6 +405,36 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 	}
 
 	return nil
+}
+func (app *App) processMessageFromMc(mcMsg c.OsChanMsg) (err error) {
+	switch mcMsg.Type {
+	case c.OsChanMsgType_Frame:
+		{
+			// Save frame pixels.
+			app.frame = mcMsg.Frame
+
+			// Copy pixels to bitmap.
+			var size = app.bitmap.GetSize()
+			if (app.clientZoneWidth != b.UINT32(size.Width)) || (app.clientZoneHeight != b.UINT32(size.Height)) {
+				return errors.ErrorFromText(c.Err_SizeMismatch)
+			}
+
+			var destinationRect = t.D2D1_RectU(0.0, 0.0, b.UINT32(size.Width), b.UINT32(size.Height))
+			lineStride := b.UINT32(size.Width) * 4
+			_, err = app.bitmap.CopyFromMemory(&destinationRect, app.frame, lineStride)
+			if err != nil {
+				return err
+			}
+
+			// Mark operation as completed.
+			mcMsg.WG.Done()
+
+			return nil
+		}
+
+	default:
+		return errors.ErrorFromText(c.Err_UnsupportedMessageType)
+	}
 }
 func (app *App) printMessage(message any) {
 	err := app.printer.ReceiveJob(message)
