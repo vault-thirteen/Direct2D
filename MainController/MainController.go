@@ -36,6 +36,7 @@ type MainController struct {
 	workWg         *sync.WaitGroup
 	mbdp           *btn.MouseButtonDownPos
 	frameImage     *mcci.Image[uint8]
+	frameImageLock *sync.Mutex
 }
 
 func NewMainController(settings *MainControllerSettings) (mc *MainController, err error) {
@@ -58,6 +59,7 @@ func NewMainController(settings *MainControllerSettings) (mc *MainController, er
 		hDataEvent:     settings.hDataEvent,
 		workWg:         new(sync.WaitGroup),
 		mbdp:           btn.NewMouseButtonDownPos(),
+		frameImageLock: new(sync.Mutex),
 	}
 
 	var x any
@@ -176,7 +178,13 @@ func (mc *MainController) processKeyboardEvent(msg *mcm.MainControllerMessage) {
 	}
 }
 func (mc *MainController) processResizeEvent(msg *mcm.MainControllerMessage) {
-	mc.frameImage.Resize(mcci.Size(msg.ResizeEvent.Width), mcci.Size(msg.ResizeEvent.Height))
+	mc.frameImageLock.Lock()
+	defer mc.frameImageLock.Unlock()
+
+	width := mcci.Size(msg.ResizeEvent.Width)
+	height := mcci.Size(msg.ResizeEvent.Height)
+
+	mc.frameImage.Resize(width, height)
 
 	frameBytes, err := mc.frameImage.ExportToDirect2D(e.DXGI_FORMAT_B8G8R8A8_UNORM, e.D2D1_ALPHA_MODE_PREMULTIPLIED)
 	if err != nil {
@@ -184,7 +192,7 @@ func (mc *MainController) processResizeEvent(msg *mcm.MainControllerMessage) {
 		return
 	}
 
-	msgToMain := c.NewOsChanMsg_Frame(frameBytes)
+	msgToMain := c.NewOsChanMsg_Frame(frameBytes, width, height)
 
 	err = mc.sendMessageToMainThread(msgToMain)
 	if err != nil {

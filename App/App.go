@@ -23,6 +23,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const (
+	Msgf_IgnoringOldMessageWithSize = "ignoring old message with size: %v x %v"
+)
+
 type App struct {
 	settings *as.AppSettings
 	instance b.HINSTANCE
@@ -75,7 +79,7 @@ func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error
 	}
 
 	// Message channel for main O.S. thread.
-	ch := make(chan c.OsChanMsg, 1)
+	ch := make(chan c.OsChanMsg, 64)
 	app.osThreadChannel = &ch
 	app.hDataEvent, err = win32.CreateEventW(nil, b.FALSE, b.FALSE, nil) // Auto-reset event.
 	if err != nil {
@@ -222,8 +226,8 @@ func (app *App) Run() (err error) {
 			b.WS_OVERLAPPEDWINDOW|b.WS_VISIBLE,
 			b.CW_USEDEFAULT,
 			b.CW_USEDEFAULT,
-			int32(app.settings.Window.Size.Width),
-			int32(app.settings.Window.Size.Height),
+			int32(app.settings.Window.Width),
+			int32(app.settings.Window.Height),
 			0,
 			0,
 			app.instance,
@@ -337,7 +341,7 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 
 	var winMsg t.MSG
 	var mcMsg c.OsChanMsg
-	var mcChannelIsClosed bool
+	var ok bool
 	var loop = true
 
 	for loop {
@@ -361,9 +365,9 @@ func (app *App) readMessagesFromOsAndMc() (err error) {
 				var haveMessages = true
 				for haveMessages {
 					select {
-					case mcMsg, mcChannelIsClosed = <-*app.osThreadChannel:
+					case mcMsg, ok = <-*app.osThreadChannel:
 						{
-							if mcChannelIsClosed {
+							if !ok {
 								haveMessages = false
 								break
 							}
@@ -410,6 +414,13 @@ func (app *App) processMessageFromMc(mcMsg c.OsChanMsg) (err error) {
 	switch mcMsg.Type {
 	case c.OsChanMsgType_Frame:
 		{
+			// Check size.
+			if (uint32(mcMsg.Width) != app.clientZoneWidth) || (uint32(mcMsg.Height) != app.clientZoneHeight) {
+				// Ignore old messages.
+				app.printMessage(cio.FormatMessage(Msgf_IgnoringOldMessageWithSize, mcMsg.Width, mcMsg.Height))
+				return nil
+			}
+
 			// Save frame pixels.
 			app.frame = mcMsg.Frame
 

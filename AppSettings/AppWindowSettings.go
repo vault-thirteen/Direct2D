@@ -1,8 +1,11 @@
 package as
 
-import c "github.com/vault-thirteen/Direct2D/common"
+import (
+	mcci "github.com/vault-thirteen/auxie/MCCI"
+)
 
 type AppWindowSettings struct {
-	Name string
-	Size c.Size
+	Name   string
+	Width  mcci.Size
+	Height mcci.Size
 }

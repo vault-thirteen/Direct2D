@@ -5,7 +5,6 @@ import (
 
 	a "github.com/vault-thirteen/Direct2D/App"
 	as "github.com/vault-thirteen/Direct2D/AppSettings"
-	c "github.com/vault-thirteen/Direct2D/common"
 	b "github.com/vault-thirteen/auxie/os/win32/base"
 	e "github.com/vault-thirteen/auxie/os/win32/enum"
 	"golang.org/x/sys/windows"
@@ -25,14 +24,12 @@ func main() {
 		},
 		LockThread: true,
 		Window: as.AppWindowSettings{
-			Name: "Window for tests with Direct2D API",
-			Size: c.Size{
-				Width:  640,
-				Height: 480,
-			},
+			Name:   "Window for tests with Direct2D API",
+			Width:  640,
+			Height: 480,
 		},
-		PrintJobsChannelSize:             16,
-		MainControllerMessageChannelSize: 16,
+		PrintJobsChannelSize:             64,
+		MainControllerMessageChannelSize: 64,
 		ImagesToLoad: []string{
 			`img\Row_of_Town_Houses.jpg`,
 		},
