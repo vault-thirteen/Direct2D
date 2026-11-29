@@ -28,9 +28,9 @@ func main() {
 			Width:  640,
 			Height: 480,
 		},
-		PrintJobsChannelSize:             1024,
-		MainControllerMessageChannelSize: 1024,
-		BackChannelSize:                  1024,
+		PrintJobsChannelSize:             1024, // See notes below.
+		MainControllerMessageChannelSize: 1024, // See notes below.
+		BackChannelSize:                  1024, // See notes below.
 		ImagesToLoad: []string{
 			`img\Row_of_Town_Houses.jpg`,
 		},
@@ -45,6 +45,32 @@ func main() {
 			AlphaMode:   e.D2D1_ALPHA_MODE_PREMULTIPLIED,
 		},
 	}
+
+	/*
+
+		Notes.
+
+		Unfortunately, architecture of Windows O.S. in incompatible with
+		concurrency model of Go programming language.
+
+		Even if you use 'MsgWaitForMultipleObjectsEx' function to simulate
+		concurrent reading of message from Windows operating system and
+		reading of messages from Go channels, architecture of Windows O.S.
+		does not allow you to read these messages truly asynchronously.
+
+		Documentation suggests that we should read all messages from O.S. if
+		they are present, but if we do so, we will have to accumulate a lot of
+		WM_SIZE messages when user is making a lot of resizing mouse movements.
+		Big numbers of accumulated WM_SIZE messages block the application's
+		pipeline and may result in crash.
+
+		To soften the negative effect of this architecture, we can increase
+		buffer sizes of Go channels, but we can not make them infinite. There
+		is always a chance that a user will abuse this behaviour and cause an
+		overflow. In Go language such overflow would simply result in goroutine
+		lock, but Windows API can not afford such behaviour, it simply crashes.
+
+	*/
 
 	instance, err := getInstance()
 	mustBeNoError(err)
