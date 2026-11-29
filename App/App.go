@@ -53,6 +53,7 @@ type App struct {
 	renderTarget               *i.ID2D1HwndRenderTarget
 	bitmap                     *i.ID2D1Bitmap
 	frame                      []byte
+	firstPaintEvent            bool
 }
 
 func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error) {
@@ -97,6 +98,12 @@ func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error
 	if err != nil {
 		return nil, err
 	}
+
+	// Windows O.S. sends first WM_SIZE message when nothing is ready.
+	// First WM_PAINT messages comes when we are ready.
+	// This architecture looks like someone's school project from the year 1995.
+	// This stupid "architecture" has not changed since Windows 95.
+	app.firstPaintEvent = true
 
 	return app, nil
 }
@@ -521,6 +528,17 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				err = c.FunctionFailure("ValidateRect")
 				app.printMessage(err)
 				return 0
+			}
+
+			// Hello, Windows 95.
+			if app.firstPaintEvent {
+				err = app.sendResizeEventMessage()
+				if err != nil {
+					app.printMessage(err)
+					return 0
+				}
+
+				app.firstPaintEvent = false
 			}
 
 			return 0
@@ -1079,6 +1097,10 @@ func (app *App) onResize(wParam b.WPARAM) (err error) {
 	}
 
 	if app.renderTarget == nil {
+		err = app.createDeviceResources()
+		if err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -1116,20 +1138,9 @@ func (app *App) onResize(wParam b.WPARAM) (err error) {
 		}
 	}
 
-	// Send message to MC.
-	{
-		var resizeEvent = mcm.NewMainControllerMessageResizeEvent(app.clientZoneWidth, app.clientZoneHeight)
-
-		var mcMsg *mcm.MainControllerMessage
-		mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_ResizeEvent, resizeEvent)
-		if err != nil {
-			return err
-		}
-
-		err = app.mc.ReceiveMessage(mcMsg)
-		if err != nil {
-			return err
-		}
+	err = app.sendResizeEventMessage()
+	if err != nil {
+		return err
 	}
 
 	return nil
@@ -1307,6 +1318,22 @@ func (app *App) selfCheck() (err error) {
 	var upA uintptr = 0xFFFFFFFFFFFFFFFF
 	if unsafe.Sizeof(upA) != 8 {
 		return errors.ErrorFromText(c.Err_UnsupportedPointerSize)
+	}
+
+	return nil
+}
+func (app *App) sendResizeEventMessage() (err error) {
+	var resizeEvent = mcm.NewMainControllerMessageResizeEvent(app.clientZoneWidth, app.clientZoneHeight)
+
+	var mcMsg *mcm.MainControllerMessage
+	mcMsg, err = mcm.NewMainControllerMessage(mcm.MainControllerMessageType_ResizeEvent, resizeEvent)
+	if err != nil {
+		return err
+	}
+
+	err = app.mc.ReceiveMessage(mcMsg)
+	if err != nil {
+		return err
 	}
 
 	return nil
