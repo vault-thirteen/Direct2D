@@ -28,8 +28,9 @@ func main() {
 			Width:  640,
 			Height: 480,
 		},
-		PrintJobsChannelSize:             64,
-		MainControllerMessageChannelSize: 64,
+		PrintJobsChannelSize:             1024,
+		MainControllerMessageChannelSize: 1024,
+		BackChannelSize:                  1024,
 		ImagesToLoad: []string{
 			`img\Row_of_Town_Houses.jpg`,
 		},

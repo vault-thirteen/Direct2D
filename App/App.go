@@ -79,7 +79,7 @@ func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error
 	}
 
 	// Message channel for main O.S. thread.
-	ch := make(chan c.OsChanMsg, 64)
+	ch := make(chan c.OsChanMsg, settings.BackChannelSize)
 	app.osThreadChannel = &ch
 	app.hDataEvent, err = win32.CreateEventW(nil, b.FALSE, b.FALSE, nil) // Auto-reset event.
 	if err != nil {
@@ -418,6 +418,7 @@ func (app *App) processMessageFromMc(mcMsg c.OsChanMsg) (err error) {
 			if (uint32(mcMsg.Width) != app.clientZoneWidth) || (uint32(mcMsg.Height) != app.clientZoneHeight) {
 				// Ignore old messages.
 				app.printMessage(cio.FormatMessage(Msgf_IgnoringOldMessageWithSize, mcMsg.Width, mcMsg.Height))
+				mcMsg.WG.Done()
 				return nil
 			}
 
@@ -439,7 +440,6 @@ func (app *App) processMessageFromMc(mcMsg c.OsChanMsg) (err error) {
 
 			// Mark operation as completed.
 			mcMsg.WG.Done()
-
 			return nil
 		}
 

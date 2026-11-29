@@ -6,6 +6,7 @@ type AppSettings struct {
 	Window                                   AppWindowSettings
 	PrintJobsChannelSize                     int
 	MainControllerMessageChannelSize         int
+	BackChannelSize                          int
 	ImagesToLoad                             []string
 	UseHardwareRendering                     bool
 	UseStraightAlphaChannelForImportedImages bool
