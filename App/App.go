@@ -44,6 +44,7 @@ type App struct {
 
 	clientZoneWidth  b.UINT32
 	clientZoneHeight b.UINT32
+	resizing         *c.Resizing
 
 	direct2DFactory            *i.ID2D1Factory
 	windowClassName            b.LPCWSTR
@@ -60,6 +61,7 @@ func NewApp(settings *as.AppSettings, instance b.HINSTANCE) (app *App, err error
 	app = &App{
 		settings: settings,
 		instance: instance,
+		resizing: c.NewResizing(),
 	}
 
 	err = app.selfCheck()
@@ -1002,6 +1004,38 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 			return 0
 		}
 
+	case e.WM_ENTERSIZEMOVE:
+		{
+			if app.settings.Debug.IsEnabled {
+				app.printMessage(c.Msg_WM_ENTERSIZEMOVE)
+			}
+
+			app.resizing.SetActive()
+		}
+
+	case e.WM_EXITSIZEMOVE:
+		{
+			if app.settings.Debug.IsEnabled {
+				app.printMessage(c.Msg_WM_EXITSIZEMOVE)
+			}
+
+			app.resizing.SetInactive()
+
+			state := app.resizing.GetLastState()
+			if state == nil {
+				return 0
+			}
+
+			err = app.resize(state.Width, state.Height, state.WParam)
+			if err != nil {
+				app.printMessage(err)
+				return 0
+			}
+
+			app.resizing.ResetHistory()
+			return 0
+		}
+
 	// WM_SIZE message can not return errors.
 	case e.WM_SIZE:
 		{
@@ -1009,25 +1043,16 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 				app.printMessage(c.Msg_WM_SIZE)
 			}
 
-			app.clientZoneWidth = b.UINT(b.LOWORD(uintptr(lParam)))
-			app.clientZoneHeight = b.UINT(b.HIWORD(uintptr(lParam)))
+			width := b.UINT(b.LOWORD(uintptr(lParam)))
+			height := b.UINT(b.HIWORD(uintptr(lParam)))
 
-			if (app.clientZoneWidth <= 0) || (app.clientZoneHeight <= 0) {
-				err = errors.ErrorFromFormattedText(c.Errf_InvalidSizeRequest, app.clientZoneWidth, app.clientZoneHeight)
-				app.printMessage(err)
+			if app.resizing.IsActive() {
+				app.resizing.RememberState(width, height, wParam)
 				return 0
 			}
 
-			err = app.onResize(wParam)
+			err = app.resize(width, height, wParam)
 			if err != nil {
-				app.printMessage(err)
-				return 0
-			}
-
-			var ret b.BOOL
-			ret = win32.InvalidateRect(app.hwnd, nil, 1)
-			if ret == 0 {
-				err = c.FunctionFailure("InvalidateRect")
 				app.printMessage(err)
 				return 0
 			}
@@ -1079,6 +1104,27 @@ func (app *App) wndProc(hwnd b.HWND, message e.WM, wParam b.WPARAM, lParam b.LPA
 	}
 
 	return win32.DefWindowProcW(hwnd, message, wParam, lParam)
+}
+func (app *App) resize(width, height b.UINT32, wParam b.WPARAM) (err error) {
+	app.clientZoneWidth = width
+	app.clientZoneHeight = height
+
+	if (app.clientZoneWidth <= 0) || (app.clientZoneHeight <= 0) {
+		return errors.ErrorFromFormattedText(c.Errf_InvalidSizeRequest, app.clientZoneWidth, app.clientZoneHeight)
+	}
+
+	err = app.onResize(wParam)
+	if err != nil {
+		return err
+	}
+
+	var ret b.BOOL
+	ret = win32.InvalidateRect(app.hwnd, nil, 1)
+	if ret == 0 {
+		return c.FunctionFailure("InvalidateRect")
+	}
+
+	return nil
 }
 func (app *App) onResize(wParam b.WPARAM) (err error) {
 	if app.settings.Debug.IsEnabled {

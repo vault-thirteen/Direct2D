@@ -15,10 +15,12 @@ const (
 	Msg_MouseX             = "Mouse.X"
 	Msg_MouseY             = "Mouse.Y"
 
-	Msg_WM_CREATE    = "WM_CREATE"
-	Msg_WM_PAINT     = "WM_PAINT"
-	Msg_WM_SIZE      = "WM_SIZE"
-	Msg_WM_CLOSE     = "WM_CLOSE"
-	Msg_WM_DESTROY   = "WM_DESTROY"
-	Msg_WM_NCDESTROY = "WM_NCDESTROY"
+	Msg_WM_CREATE        = "WM_CREATE"
+	Msg_WM_PAINT         = "WM_PAINT"
+	Msg_WM_SIZE          = "WM_SIZE"
+	Msg_WM_CLOSE         = "WM_CLOSE"
+	Msg_WM_DESTROY       = "WM_DESTROY"
+	Msg_WM_NCDESTROY     = "WM_NCDESTROY"
+	Msg_WM_ENTERSIZEMOVE = "WM_ENTERSIZEMOVE"
+	Msg_WM_EXITSIZEMOVE  = "WM_EXITSIZEMOVE"
 )
