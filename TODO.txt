@@ -1,0 +1,5 @@
+Further experiments with Direct2D API in Go language require stable support
+for SIMD CPU instructions in Go language.
+
+At this moment of time, Go's packages `simd` and `simd/archsimd` still have an
+experimental state.
